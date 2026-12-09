@@ -1,0 +1,11 @@
+# Conda environment for the Satellite - ECV Sankeys.
+#   conda env create -f environment.yml
+#   conda activate ecv-mission-sankey
+# The PNG, PDF and SVG exports also need Google Chrome or Chromium, installed separately.
+name: ecv-mission-sankey
+channels:
+  - conda-forge
+dependencies:
+  - python>=3.10
+  - pandas>=2.0
+  - openpyxl>=3.1

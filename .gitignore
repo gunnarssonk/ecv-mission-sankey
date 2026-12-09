@@ -1,0 +1,10 @@
+# macOS and Python leftovers
+.DS_Store
+__pycache__/
+*.pyc
+
+# Excel's lock file while the workbook is open
+~$*
+
+# local editor settings
+.claude/settings.local.json

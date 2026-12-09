@@ -1,0 +1,467 @@
+<!--
+  Interactive layer for the Satellite - ECV Sankeys.
+
+  Shared by ecv-mission.py, ecv-mission-domain.py and ecv-mission-select.py:
+  each inlines this file into the figures it writes and calls attachInteraction()
+  once the figure is drawn. The PNG export (?export) skips it, so the static
+  figure is unchanged.
+
+  What it adds:
+  - Hover, or keyboard-focus, a mission, an ECV, a link, an agency or domain
+    header, or a legend entry: its links stay lit, the rest of the figure fades,
+    and a small card sums up what is connected.
+  - Click, tap or Enter pins that view: the card then lists every connected
+    mission or ECV project. Click elsewhere or press Esc to clear.
+  - In a pinned card, a name is a link to its web page (opened in a new tab)
+    where the node carries a `url`; the scripts take these from
+    data/ecv-mission-links.csv.
+  - ?embed in the URL drops the page background and lets the figure fill its
+    frame, for an <iframe>: the frame's width sets the figure's size. The page
+    then posts its height to the parent window as { type: "ecv-mission:height", height }.
+  - ?embed&dark draws it for a dark page (see the template); the card and the
+    highlights below follow.
+
+  Edit the constants at the top of attachInteraction() to change how it behaves,
+  and the <style> block to change how the card and the fading look.
+-->
+<style>
+  /* Narrower window than the figure: scale it down, never up. */
+  body:not(.export) #chart { max-width: 100%; }
+  body:not(.export) #chart svg { display: block; max-width: 100%; height: auto; }
+
+  /* ?embed in the URL: no page chrome, the figure fills its frame */
+  body.embed { background: transparent; padding: 0; display: block; }
+  body.embed #chart { display: block; box-shadow: none; margin: 0 auto; }
+  body.embed #chart svg { width: 100%; max-height: 100vh; }   /* a frame too short shrinks it, never crops it */
+
+  /* ---- fading: everything outside the current view steps back ---- */
+  g.links, .satlabel, .ecv, rect.sat, rect.missionbox { transition: opacity 0.15s, fill-opacity 0.15s; }
+  svg.has-focus g.links { opacity: 0.1; }
+  svg.has-focus .satlabel:not(.on), svg.has-focus .ecv:not(.on) { fill-opacity: 0.32; }
+  svg.has-focus rect.sat:not(.on) { fill-opacity: 0.2; }
+  svg.has-focus rect.missionbox:not(.on) { fill-opacity: 0.06; }
+  .satlabel.primary, .ecv.primary { font-weight: 700; }   /* the row the view starts from */
+  g.links-focus { pointer-events: none; }
+
+  /* ---- hover targets: invisible, larger than the marks they stand for ---- */
+  .hit { fill: transparent; stroke: none; cursor: pointer; outline: none; }
+  .hit.linkhit { fill: none; stroke: transparent; pointer-events: stroke; }
+  .hit.rowhit.primary { fill: rgba(0, 50, 71, 0.08); }
+  .hit:focus-visible { stroke: #003247; stroke-width: 1.5px; }
+  body.dark .hit.rowhit.primary { fill: rgba(255, 255, 255, 0.08); }
+  body.dark .hit:focus-visible { stroke: #9adcfb; }
+
+  /* ---- card ---- */
+  .card { position: absolute; left: 0; top: 0; z-index: 100; width: max-content;
+    max-width: min(300px, calc(100vw - 16px));
+    background: rgba(24, 28, 32, 0.96); color: #d5dadd; border-radius: 6px;
+    padding: 10px 13px 9px; font-size: 12px; line-height: 1.45; text-align: left;
+    box-shadow: 0 4px 18px rgba(0, 0, 0, 0.24);
+    pointer-events: none; opacity: 0; visibility: hidden;
+    transition: opacity 0.12s, visibility 0s 0.12s; }
+  .card.show { opacity: 1; visibility: visible; transition: opacity 0.12s; }
+  body.dark .card { border: 1px solid rgba(255, 255, 255, 0.2); box-shadow: 0 4px 18px rgba(0, 0, 0, 0.6); }
+  .card.show.pinned { pointer-events: auto; }
+  .card .eyebrow { font-size: 10px; letter-spacing: 0.08em; text-transform: uppercase; color: #9fb3c4; }
+  .card .title { font-size: 13.5px; font-weight: 700; color: #fff; margin: 1px 0 3px; }
+  .card .gh { margin-top: 8px; font-size: 10px; letter-spacing: 0.06em; text-transform: uppercase; color: #9fb3c4; }
+  .card .names { color: #fff; }
+  .card .derived  { text-decoration: underline dashed #9fb3c4; text-underline-offset: 3px; }
+  .card .historic { text-decoration: underline dotted #9fb3c4; text-underline-offset: 3px; }
+  .card .key { margin-top: 8px; font-size: 11px; color: #b3bcc3; }
+  .card .key.mark { font-style: italic; }
+  .card .title .years { font-weight: 400; color: #9fb3c4; }  /* a mission's launch and end year */                 /* what the underlining means */
+  .card a { color: #a9d8f5; text-decoration: none; }      /* a name with a web page, in a pinned card */
+  .card a:hover, .card a:focus-visible { text-decoration: underline; }
+  .card .sum { margin-top: 5px; color: #fff; }
+  .card .sum .k { color: #9fb3c4; }
+  .card .foot { margin-top: 9px; padding-top: 6px; border-top: 1px solid rgba(255, 255, 255, 0.14);
+    font-size: 11px; color: #9aa5ad; }
+
+  @media (prefers-reduced-motion: reduce) {
+    .card, .card.show, g.links, .satlabel, .ecv, rect.sat, rect.missionbox { transition: none; }
+  }
+  @media print { .card, g.hits { display: none; } }
+</style>
+<script>
+function attachInteraction(fig) {
+  const { svg, g, sats, ecvs, links, groups, blocks } = fig;
+  const body = document.body;
+  if (body.classList.contains("export")) return;      // the PNG stays the static figure
+  if (location.search.includes("embed")) {
+    body.classList.add("embed");
+    // A browser paints a solid backdrop behind a frame whose colour scheme differs
+    // from the page around it, which would put a white box behind a dark figure.
+    // "light dark" makes this page take on the scheme of the page that embeds it.
+    document.documentElement.style.colorScheme = "light dark";
+  }
+
+
+  // ---- SETTINGS -------------------------------------------------------------
+  const LINK_HIT  = 9;      // narrowest hover target around a link, in px
+  const SOLO_W    = 2.5;    // a link shown on its own is drawn at least this wide
+  const HEAD_H    = 15;     // height of the hover target over a block header
+  const CARD_GAP  = 16;     // btw the card and the pointer or row
+  const CARD_EDGE = 8;      // btw the card and the window edge
+  const NO_HOVER  = window.matchMedia("(hover: none)").matches;   // touch screens
+
+  const PIN_HINT    = "Click to pin";                       // under a card while hovering
+  const LIST_HINT   = what => `Click to pin and list the ${what}`;
+  const PINNED_HINT = NO_HOVER ? "Tap elsewhere to clear" : "Pinned. Click elsewhere or press Esc to clear";
+  const HERE = "in this figure", ALL = "in the full mapping";
+  // What a row's card counts against. Each script words these for its own figure,
+  // e.g. "ESA CCI ECV projects supported by the Sentinel missions".
+  const ECV_SCOPE = fig.ecvScope || `ECV projects ${HERE}`;
+  const SAT_SCOPE = fig.satScope || `missions ${HERE}`;
+
+
+  // ---- HELPERS --------------------------------------------------------------
+  // Workbook text always goes in through textContent, never as markup.
+  const el = (tag, cls, text) => {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text != null) n.textContent = text;
+    return n;
+  };
+  const count = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+  const nEcvs = n => count(n, "ECV project", "ECV projects"), nSats = n => count(n, "mission", "missions"),
+        nLinks = n => count(n, "link", "links");
+  const upperFirst = s => s.charAt(0).toUpperCase() + s.slice(1);
+  const lowerFirst = s => s.charAt(0).toLowerCase() + s.slice(1);
+  const distinct = xs => new Set(xs).size;
+
+  // [{ name, items }], in the order the names first occur
+  const groupBy = (items, key) => {
+    const m = new Map();
+    items.forEach(d => { const k = key(d); if (!m.has(k)) m.set(k, []); m.get(k).push(d); });
+    return [...m].map(([name, its]) => ({ name, items: its }));
+  };
+
+  const typeLabel = t => (fig.linkLabel || {})[t] || t;
+  const typeNote  = t => (fig.linkNotes || {})[t] || "";
+  // how a name is underlined in a card, echoing the link's stroke in the figure
+  const markOf = t => /^derived/i.test(t) ? "derived" : /^historic/i.test(t) ? "historic" : "";
+
+  // A node's name: a link to its web page where it has one, plain text otherwise.
+  const nameEl = (d, cls) => {
+    if (!/^https?:\/\//.test(d.url || "")) return el("span", cls, d.label);
+    const a = el("a", cls, d.label);
+    a.href = d.url; a.target = "_blank"; a.rel = "noopener";
+    return a;
+  };
+
+  const linksOfSats = ds => { const s = new Set(ds.map(d => d.i)); return links.filter(l => s.has(l.si)); };
+  const linksOfEcvs = ds => { const s = new Set(ds.map(d => d.i)); return links.filter(l => s.has(l.ti)); };
+  const byEcv = ls => [...ls].sort((a, b) => a.ti - b.ti);       // figure order, top to bottom
+  const bySat = ls => [...ls].sort((a, b) => a.si - b.si);
+
+
+  // ---- CARDS ----------------------------------------------------------------
+  // `title` is text, or the element nameEl() makes
+  const cardHead = (eyebrow, title, lead) => {
+    const box = el("div"), head = el("div", "title");
+    head.append(title);
+    box.append(el("div", "eyebrow", eyebrow), head);
+    if (lead) box.append(el("div", "lead", lead));
+    return box;
+  };
+
+  // hovering: one line, each group and how many of its names are linked
+  const groupCounts = (box, ls, groupOf) => {
+    const row = el("div", "sum");
+    groupBy(ls, groupOf).forEach((gp, i) => {
+      if (i) row.append(el("span", "k", " · "));
+      row.append(`${gp.name} `, el("span", "k", String(gp.items.length)));
+    });
+    box.append(row);
+    return box;
+  };
+
+  // pinned: the linked names under their group headers, then a key for any underlining used
+  const groupNames = (box, ls, groupOf, nodeOf) => {
+    groupBy(ls, groupOf).forEach(gp => {
+      box.append(el("div", "gh", `${gp.name} · ${gp.items.length}`));
+      const row = el("div", "names");
+      gp.items.forEach((l, i) => {
+        if (i) row.append(", ");
+        row.append(nameEl(nodeOf(l), markOf(l.link_type)));
+      });
+      box.append(row);
+    });
+    groupBy(ls.filter(l => markOf(l.link_type)), l => l.link_type).forEach(gp => {
+      const key = el("div", "key mark");
+      key.append(el("span", markOf(gp.name), "Underlined"),
+                 `: ${lowerFirst(typeLabel(gp.name))} (${gp.items.length})`);
+      box.append(key);
+    });
+    return box;
+  };
+
+  // "; 22 ECV projects in the full mapping", when the figure shows only part of a node's links
+  const beyond = (d, shown, noun) => d.n_all > shown ? `; ${noun(d.n_all)} ${ALL}` : "";
+
+  const satCard = (d, full) => {
+    const ls = byEcv(linksOfSats([d]));
+    const title = el("span");
+    title.append(full ? nameEl(d) : d.label);
+    if (d.years) title.append(el("span", "years", ` (${d.years})`));
+    const box = cardHead(d.agency, title,
+      `${d.label} supplies ${ls.length} of the ${ecvs.length} ${ECV_SCOPE}${beyond(d, ls.length, nEcvs)}.`);
+    return full ? groupNames(box, ls, l => l.domain, l => ecvs[l.ti])
+                : groupCounts(box, ls, l => l.domain);
+  };
+
+  const ecvCard = (d, full) => {
+    const ls = bySat(linksOfEcvs([d]));
+    const box = cardHead(`${d.domain} ECV project`, full ? nameEl(d) : d.label,
+      `Supplied by ${ls.length} of the ${sats.length} ${SAT_SCOPE}${beyond(d, ls.length, nSats)}.`);
+    return full ? groupNames(box, ls, l => l.agency, l => sats[l.si])
+                : groupCounts(box, ls, l => l.agency);
+  };
+
+  const linkCard = l => {
+    const note = typeNote(l.link_type);
+    const box = cardHead(`Link \u00b7 ${typeLabel(l.link_type)}`,
+                         `${sats[l.si].label} \u2192 ${ecvs[l.ti].label}`, note && upperFirst(note) + ".");
+    box.append(el("div", "key", `${l.agency} \u00b7 ${l.domain}`));
+    return box;
+  };
+
+  // a header's card: one line per group on the other side of the figure
+  const countRows = (box, groupsOf, text) => {
+    groupsOf.forEach(gp => {
+      const row = el("div", "sum");
+      row.append(`${gp.name} `, el("span", "k", text(gp.items)));
+      box.append(row);
+    });
+    return box;
+  };
+
+  const agencyCard = (gr, ls) => countRows(
+    cardHead("Agency group", gr.name,
+      `${upperFirst(nSats(gr.items.length))} supplying ${distinct(ls.map(l => l.ti))} of the ` +
+      `${nEcvs(ecvs.length)} ${HERE} (${nLinks(ls.length)}).`),
+    groupBy(byEcv(ls), l => l.domain),
+    its => `${nLinks(its.length)} to ${nEcvs(distinct(its.map(l => l.ti)))}`);
+
+  const domainCard = (b, ls) => countRows(
+    cardHead("ECV domain", b.name,
+      `${upperFirst(nEcvs(b.items.length))} supplied by ${distinct(ls.map(l => l.si))} of the ` +
+      `${nSats(sats.length)} ${HERE} (${nLinks(ls.length)}).`),
+    groupBy(bySat(ls), l => l.agency),
+    its => `${nLinks(its.length)} from ${nSats(distinct(its.map(l => l.si)))}`);
+
+  const typeCard = (t, ls) => {
+    const box = cardHead("Link type", typeLabel(t), `${ls.length} of the ${nLinks(links.length)} ${HERE}.`);
+    if (typeNote(t)) box.append(el("div", "key", upperFirst(typeNote(t)) + "."));
+    return box;
+  };
+
+
+  // ---- VIEWS ----------------------------------------------------------------
+  // A view is a set of links: the ones that stay lit. `primary` are the rows it
+  // starts from; `card(pinned)` builds what the card says, briefly while hovering
+  // and in full once pinned; `hint` sits under it; `label` is read by screen readers.
+  const view = (ls, primary, card, hint, label) => ({
+    links: new Set(ls), sats: new Set(ls.map(l => l.si)), ecvs: new Set(ls.map(l => l.ti)),
+    primary: new Set(primary), card, hint, label,
+  });
+  const names = (ls, nameOf) => ls.map(nameOf).join(", ");
+
+  const satView = new Map(sats.map(d => {
+    const ls = byEcv(linksOfSats([d]));
+    return [d, view(ls, [d], full => satCard(d, full), LIST_HINT("ECV projects"),
+      `${d.label}, ${d.agency}. Supplies ${nEcvs(ls.length)}: ${names(ls, l => ecvs[l.ti].label)}.`)];
+  }));
+  const ecvView = new Map(ecvs.map(d => {
+    const ls = bySat(linksOfEcvs([d]));
+    return [d, view(ls, [d], full => ecvCard(d, full), LIST_HINT("missions"),
+      `${d.label}, ${d.domain} ECV project. Supplied by ${nSats(ls.length)}: ${names(ls, l => sats[l.si].label)}.`)];
+  }));
+  const linkView = new Map(links.map(l =>
+    [l, view([l], [sats[l.si], ecvs[l.ti]], () => linkCard(l), PIN_HINT)]));
+
+  // A header or legend entry only gets a view if it picks out part of the figure.
+  const partial = ls => ls.length > 0 && ls.length < links.length;
+  const agencyView = new Map(groups.map(gr => [gr, linksOfSats(gr.items)]).filter(([, ls]) => partial(ls))
+    .map(([gr, ls]) => [gr, view(ls, [], () => agencyCard(gr, ls), PIN_HINT,
+      `${gr.name}: ${nSats(gr.items.length)}, ${nLinks(ls.length)}.`)]));
+  const domainView = new Map(blocks.map(b => [b, linksOfEcvs(b.items)]).filter(([, ls]) => partial(ls))
+    .map(([b, ls]) => [b, view(ls, [], () => domainCard(b, ls), PIN_HINT,
+      `${b.name}: ${nEcvs(b.items.length)}, ${nLinks(ls.length)}.`)]));
+  const typeView = new Map(groupBy(links, l => l.link_type).filter(gp => partial(gp.items))
+    .map(gp => [gp.name, view(gp.items, [], () => typeCard(gp.name, gp.items), PIN_HINT,
+      `${typeLabel(gp.name)}: ${nLinks(gp.items.length)}.`)]));
+
+
+  // ---- DRAW A VIEW ----------------------------------------------------------
+  // The lit links are redrawn in their own layer above the faded ones, so the
+  // drawing order of the figure, and with it what the pointer is over, never changes.
+  const pathOf = new Map();
+  g.selectAll("g.links path.link").each(function (l) { pathOf.set(l, this); });
+  const lit = g.insert("g", "g.links + *").attr("class", "links-focus");
+  const satLabels = g.selectAll("text.satlabel"), ecvLabels = g.selectAll("text.ecv");
+  const satBars = g.selectAll("rect.sat"), satBoxes = g.selectAll("rect.missionbox");
+  const hits = g.append("g").attr("class", "hits");
+
+  function draw(v) {
+    svg.classed("has-focus", !!v);
+    const ls = v ? links.filter(l => v.links.has(l)) : [];
+    lit.selectAll("path").data(ls, l => l.source + "→" + l.target).join("path")
+      .attr("class", "link").attr("d", fig.linkPath).attr("stroke-opacity", 0.95)
+      .attr("stroke", l => pathOf.get(l).getAttribute("stroke"))
+      .attr("stroke-dasharray", l => pathOf.get(l).getAttribute("stroke-dasharray"))
+      .attr("stroke-width", l => ls.length === 1 ? Math.max(l.w, SOLO_W) : l.w);
+    const on = set => d => !!v && set.has(d.i), first = d => !!v && v.primary.has(d);
+    satLabels.classed("on", on(v && v.sats)).classed("primary", first);
+    ecvLabels.classed("on", on(v && v.ecvs)).classed("primary", first);
+    satBars.classed("on", on(v && v.sats));
+    satBoxes.classed("on", on(v && v.sats));
+    hits.selectAll("rect.rowhit").classed("primary", first);
+  }
+
+
+  // ---- CARD: SHOW AND PLACE --------------------------------------------------
+  const card = body.appendChild(el("div", "card"));
+  card.setAttribute("role", "status");
+  let hover = null, pinned = null, pinnedAt = null, at = [0, 0];   // `at`: page coordinates
+
+  const moveTo = ([x, y]) => { card.style.transform = `translate(${Math.round(x)}px, ${Math.round(y)}px)`; };
+
+  // Beside the anchor, on the preferred side if the card fits there, else on the
+  // other, else on whichever has more room; always inside the window.
+  function place(a, side) {
+    const w = card.offsetWidth, h = card.offsetHeight;
+    const vw = document.documentElement.clientWidth, vh = window.innerHeight;
+    const room = { left: a.left - CARD_GAP - CARD_EDGE, right: vw - a.right - CARD_GAP - CARD_EDGE };
+    const other = side === "left" ? "right" : "left";
+    const use = room[side] >= w ? side : room[other] >= w ? other : room[side] >= room[other] ? side : other;
+    const x = use === "left" ? a.left - CARD_GAP - w : a.right + CARD_GAP;
+    at = [Math.max(CARD_EDGE, Math.min(x, vw - CARD_EDGE - w)) + window.scrollX,
+          Math.max(CARD_EDGE, Math.min(a.top, vh - CARD_EDGE - h)) + window.scrollY];
+    moveTo(at);
+  }
+
+  // Where a card hangs from. A link's card follows the pointer. A row's or a
+  // header's sits beside its whole band, so it never covers that column's names.
+  // From the keyboard there is no pointer: the card hangs under the target.
+  const anchor = (node, e, band) => {
+    const r = node.getBoundingClientRect();
+    return {
+      left:  band || !e ? r.left  : e.clientX,
+      right: band || !e ? r.right : e.clientX,
+      top:   e ? e.clientY + 12 : r.bottom + 4,
+    };
+  };
+
+  function show() {
+    const v = hover || pinned;
+    draw(v);
+    card.classList.toggle("show", !!v);
+    if (!v) return;
+    const isPinned = v === pinned;
+    card.classList.toggle("pinned", isPinned);
+    card.replaceChildren(v.card(isPinned), el("div", "foot", isPinned ? PINNED_HINT : v.hint));
+    if (isPinned && pinnedAt) moveTo(pinnedAt);
+  }
+
+  function togglePin(v, anchor, side) {
+    if (pinned === v) { pinned = null; show(); return; }
+    pinned = v;
+    show();
+    place(anchor, side);
+    pinnedAt = at;
+  }
+
+
+  // ---- WIRE UP A SET OF TARGETS ----------------------------------------------
+  // `viewOf` maps a target's datum to its view. `side` is where its card prefers
+  // to sit, `band` whether it sits beside the target or follows the pointer, and
+  // `keyboard` whether the target can also be reached with Tab.
+  function bind(sel, viewOf, { side = "right", band = false, keyboard = true } = {}) {
+    sel
+      .on("pointerenter", (e, d) => {
+        if (e.pointerType === "touch") return;         // touch goes straight to click
+        hover = viewOf(d);
+        show();
+        if (hover !== pinned) place(anchor(e.currentTarget, e, band), side);
+      })
+      .on("pointermove", (e, d) => {
+        if (e.pointerType !== "touch" && hover === viewOf(d) && hover !== pinned) place(anchor(e.currentTarget, e, band), side);
+      })
+      .on("pointerleave", (e, d) => { if (hover === viewOf(d)) { hover = null; show(); } })
+      .on("click", (e, d) => { e.stopPropagation(); togglePin(viewOf(d), anchor(e.currentTarget, e, band), side); });
+    if (!keyboard) return;
+    sel.attr("tabindex", 0).attr("role", "button").attr("aria-label", d => viewOf(d).label)
+      .on("focus", function (e, d) {
+        if (!this.matches(":focus-visible")) return;   // a mouse click focuses too; hover covers that
+        hover = viewOf(d);
+        show();
+        if (hover !== pinned) place(anchor(this), side);
+      })
+      .on("blur", (e, d) => { if (hover === viewOf(d)) { hover = null; show(); } })
+      .on("keydown", function (e, d) {
+        if (e.key !== "Enter" && e.key !== " ") return;
+        e.preventDefault();
+        togglePin(viewOf(d), anchor(this), side);
+      });
+  }
+
+
+  // ---- HOVER TARGETS ----------------------------------------------------------
+  // Links first, so the rows and headers drawn after them win where they meet.
+  bind(hits.selectAll("path").data(links).join("path")
+    .attr("class", "hit linkhit").attr("d", fig.linkPath)
+    .attr("stroke-width", l => Math.max(l.w + 4, LINK_HIT)),
+    l => linkView.get(l), { keyboard: false });
+
+  const headHits = (views, cls, [x0, x1]) => hits.selectAll("rect." + cls).data([...views.keys()]).join("rect")
+    .attr("class", "hit " + cls).attr("x", x0).attr("width", x1 - x0)
+    .attr("y", r => r.top - fig.headerPad - HEAD_H + 4).attr("height", HEAD_H);
+  const rowHits = (items, cls, [x0, x1], pitch) => hits.selectAll("rect." + cls).data(items).join("rect")
+    .attr("class", "hit rowhit " + cls).attr("x", x0).attr("width", x1 - x0)
+    .attr("y", d => d.cy - pitch / 2).attr("height", pitch);
+
+  bind(headHits(agencyView, "agencyhit", fig.leftX), gr => agencyView.get(gr), { side: "left", band: true });
+  bind(rowHits(sats, "sathit", fig.leftX, fig.rowL), d => satView.get(d), { side: "left", band: true });
+  bind(headHits(domainView, "domainhit", fig.rightX), b => domainView.get(b), { side: "right", band: true });
+  bind(rowHits(ecvs, "ecvhit", fig.rightX, fig.rowR), d => ecvView.get(d), { side: "right", band: true });
+
+  // legend entries: a target over the stroke sample and its name
+  svg.selectAll("g.legenditem").filter(t => typeView.has(t)).each(function (t) {
+    const b = this.getBBox(), PAD = 4;
+    bind(d3.select(this).append("rect").datum(t).attr("class", "hit")
+      .attr("x", b.x - PAD).attr("y", b.y - PAD)
+      .attr("width", b.width + PAD * 2).attr("height", b.height + PAD * 2),
+      type => typeView.get(type));
+  });
+
+
+  // ---- CLEARING ----------------------------------------------------------------
+  // Targets stop their own clicks, so any click that arrives here landed elsewhere.
+  document.addEventListener("click", e => {
+    if (pinned && !card.contains(e.target)) { pinned = null; show(); }
+  });
+  document.addEventListener("keydown", e => {
+    if (e.key === "Escape" && (pinned || hover)) { pinned = null; hover = null; show(); }
+  });
+
+
+  // ---- PAGE --------------------------------------------------------------------
+  // In an <iframe>, tell the parent page how tall the figure is: now, whenever it
+  // changes, and a few more times early on, since a message sent before the
+  // parent has started listening is lost.
+  if (body.classList.contains("embed") && window.parent !== window) {
+    // the height the figure needs at the frame's width, not the height it has now
+    const node = svg.node();
+    const post = () => {
+      const vb = node.viewBox.baseVal, w = node.getBoundingClientRect().width;
+      if (vb && vb.width && w) window.parent.postMessage(
+        { type: "ecv-mission:height", height: Math.ceil(w * vb.height / vb.width) }, "*");
+    };
+    new ResizeObserver(post).observe(document.documentElement);
+    window.addEventListener("load", post);
+    [300, 1000, 3000].forEach(ms => setTimeout(post, ms));
+  }
+}
+</script>

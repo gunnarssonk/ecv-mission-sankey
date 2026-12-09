@@ -1,0 +1,523 @@
+<!--
+  Figure template for the Satellite - ECV Sankeys.
+
+  Shared by ecv-mission.py, ecv-mission-domain.py and ecv-mission-select.py.
+  render_html() in ecv_mission_common.py drops this comment and fills in:
+    __PAGE_TITLE__   the browser-tab title
+    __SOURCE__       the workbook the figure was drawn from, e.g. "ecv-mission-sankey v1.0"
+    __D3_SCRIPT__    the vendored plotting library
+    __INTERACTIVE__  the hover and click-to-pin layer (ecv-mission-interactive.html)
+    __DATA_JSON__    the links, missions and ECVs to draw
+    __FIGURE_JSON__  what differs between the scripts: title, subtitle, row pitches,
+                     thinnest link, colouring, wording of the cards
+
+  To change how every figure is drawn (colours, sizes, spacing, the note under
+  the figure), edit the constants at the top of the <script> below. Row pitches
+  and wording are per figure: see LAYOUT, TITLE and SUBTITLES in each script.
+
+  ?dark in the URL draws the figure for a dark page: no background of its own,
+  light text, and lighter colours where the light ones would sink into black.
+  The dark values sit beside the light ones in the constants below.
+-->
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__PAGE_TITLE__</title>
+<meta name="source" content="__SOURCE__">
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: Arial, Helvetica, sans-serif;
+         background: #f2f2f0; color: #333; padding: 28px;
+         display: flex; justify-content: center; }
+  #chart { background: #fff; display: inline-block;
+           box-shadow: 0 1px 4px rgba(0,0,0,0.10); }
+  @media print {
+    @page { size: A4 portrait; margin: 0; }
+    body { background: #fff; padding: 0; }
+    #chart { box-shadow: none; }
+  }
+  /* ?export in the URL: bare figure, for the PNG screenshot */
+  body.export { background: #fff; padding: 0; display: block; }
+  body.export #chart { box-shadow: none; display: block; }
+  body.export #chart svg { display: block; }   /* no gap under it, so the PDF is exactly one page */
+  /* ?dark in the URL: for a dark page; the figure has no background of its own */
+  body.dark { background: #000; color: #fff; }
+  body.dark #chart { background: transparent; box-shadow: none; }
+  body.export.dark { background: transparent; }
+  svg text { font-family: Arial, Helvetica, sans-serif; }
+  .link { fill: none; }
+</style>
+</head>
+<body>
+<div id="chart"></div>
+__D3_SCRIPT__
+__INTERACTIVE__
+<script>
+
+// Both written by the script that made this figure: DATA is what to draw (links,
+// missions, ECVs), FIGURE is what differs between the three scripts (wording,
+// row pitches, colouring).
+const DATA   = __DATA_JSON__;
+const FIGURE = __FIGURE_JSON__;
+const EXPORT = location.search.includes("export");
+if (EXPORT) document.body.classList.add("export");
+const DARK = new URLSearchParams(location.search).has("dark");   // ?dark: drawn for a dark page
+if (DARK) document.body.classList.add("dark");
+
+
+// ---- COLOUR --------------------------------------------------------------
+// One blue per agency group, a scale from ESA dark blue down to the lightest:
+// flows and bars, the same blue for text (darkened where the flow blue is too
+// pale to read), and a tint for the box behind the group. Unknown groups fall
+// back to grey.
+// Four steps that differ in lightness AND saturation, so they stay apart in
+// print and where the flows overlap: navy, clear mid blue, bright sky blue, grey-blue.
+// Each list follows the order of the agency groups (AGENCY_LABELS in
+// ecv_mission_common.py): ESA, then NASA / NOAA, then JAXA, then the others.
+// So a group can be renamed there without touching the colours here.
+// On a dark page the order of lightness turns round: ESA, darkest on white,
+// becomes the lightest, so it still stands out most.
+const AGENCY_COLOR = DARK                                                  // flows and bars
+  ? ["#9adcfb", "#3a8fd9", "#22b5c8", "#8796a3"]
+  : ["#003247", "#2672a8", "#5db6e0", "#9fb3c4"];                          // the first is ESA dark blue
+const AGENCY_COLOR_DARK = DARK                                             // group headers
+  ? ["#c4ebfd", "#82b9ea", "#74d3df", "#b0bbc5"]
+  : ["#003247", "#1d5a85", "#2f87ae", "#627c92"];
+const AGENCY_BAND = DARK ? AGENCY_COLOR : ["#d4dde2", "#d9e7f2", "#dff2fa", "#e9eef2"];   // box behind the group
+const AGENCY_BAND_OPACITY = DARK ? 0.13 : null;   // on a dark page the box is a faint tint of the group's colour
+const FALLBACK = DARK ? { flow: "#8a8a8a", text: "#b5b5b5", band: "#8a8a8a" }
+                      : { flow: "#9a9a9a", text: "#666666", band: "#e9e9e9" };
+const agencyRank = Object.fromEntries(DATA.agencies.map((a, i) => [a, i]));
+const ofAgency = (table, name, fallback) => table[agencyRank[name]] || fallback;
+
+// ecv-mission-select.py only. With --colour-by mission each chosen mission takes the next colour here, in
+// column order, for its bar and flows, and sits in its own box tinted with it
+// (label in black). --colour-by mission-text colours the label instead of a box.
+const MISSION_BOX_OPACITY = DARK ? 0.24 : 0.18;   // tint of the per-mission boxes
+const MISSION_BOX_GAP     = 3;      // white space between neighbouring boxes
+const MISSION_PALETTE = DARK ? [   // the same hues, lighter, for a dark page
+  "#9adcfb", "#f0b866", "#6cc48a", "#e07a5f", "#a58bd6",
+  "#4fb8d1", "#e3c048", "#c09a74", "#e68bb0", "#9aacbf",
+] : [
+  "#003247",   // ESA dark blue
+  "#e6a550",   // orange
+  "#4f9d69",   // green
+  "#b5563f",   // brick
+  "#7a5fa6",   // purple
+  "#2f8fa8",   // teal
+  "#c9a227",   // mustard
+  "#8c6d4f",   // brown
+  "#d4719a",   // pink
+  "#6b7f94",   // slate
+];
+
+// Link type: direct records are solid, derived ones dashed, historic ones dotted,
+// with a slightly lighter tone each step. A legend row under the subtitle names
+// the styles that occur in the figure.
+const DERIVED = "Derived (via other CCI products)";
+// How derived links differ from direct ones:
+//   "dash"  keeps the agency colour and dashes the stroke
+//   "grey"  draws them solid in a neutral warm grey, so colour alone means direct
+const DERIVED_STYLE = "dash";
+const DERIVED_GREY  = DARK ? "#8f8880" : "#b9b1a8";
+const LINK_DASH    = { "Direct": null, [DERIVED]: DERIVED_STYLE === "dash" ? "6 3" : null, "Historic": "2 2.5" };
+const LINK_OPACITY = { "Direct": 0.6,  [DERIVED]: DERIVED_STYLE === "dash" ? 0.55 : 0.75, "Historic": 0.5 };
+const LINK_LABEL   = { "Direct": "Direct", [DERIVED]: "Derived", "Historic": "Historic" };
+const LINK_DASH_DEFAULT = null, LINK_OPACITY_DEFAULT = 0.55;
+const LEGEND_INK = DARK ? "#e8ebed" : "#2b2b2b";   // the sample strokes in the legend, the colour of the titles
+const isGreyDerived = t => DERIVED_STYLE === "grey" && t === DERIVED;
+
+const SECTION_TITLE = DARK ? "#d3d9de" : "#4d4d4d";   // column titles and block headers
+const DOMAIN_SPINE  = DARK ? "#66717b" : "#b4b4b4";   // thin bar beside each domain block
+const BAND          = DARK ? "#ffffff" : "#f5f6f7";   // box behind each domain's ECVs
+const BAND_OPACITY  = DARK ? 0.07 : null;               // on a dark page, a faint white tint
+const INK   = DARK ? "#ffffff" : "#2b2b2b";
+const MUTED = DARK ? "#a7b1b9" : "#6b6b6b";
+const RULE  = DARK ? "#ffffff" : "#d9dcdf", RULE_OPACITY = DARK ? 0.25 : null;
+
+
+// ---- TYPE -----------------------------------------------------------------
+const TITLE_SIZE = 12, SUB_SIZE = 10, NOTE_SIZE = 10;
+const SAT_SIZE = 9, ECV_SIZE = 9.5;                 // node labels
+const DOMAIN_SIZE = 9, GROUP_SIZE = 9;              // block headers and column titles
+const HEADER_TRACK = 1.1, GROUP_TRACK = 0.9;        // letter-spacing
+
+
+// ---- TEXT -----------------------------------------------------------------
+// Worded by the script that made this figure (its TITLE and SUBTITLES, with
+// counts from the data); the subtitle lines are wrapped into one paragraph below.
+const TITLE     = FIGURE.title;
+const SUBTITLES = FIGURE.subtitles;
+
+// Printed under the figure, run together on one line: the note, then the source.
+const NOTE   = "Each row on the left is one mission or satellite series.";
+const SOURCE = "Source: ESA Climate Change Initiative (climate.esa.int).";
+const VERSION_NOTE = FIGURE.version ? `Mapping ${FIGURE.version}.` : "";   // from the workbook's file name
+
+
+// ---- FLOWS ----------------------------------------------------------------
+const STUB     = 10;     // flat run at the ECV end after the curve ends
+const BAR_W    = 5;
+const MIN_LINK = FIGURE.min_link;   // thinnest link and thinnest bar, so the two always match; set per script
+
+
+// ---- COLUMNS ---------------------------------------------------------------
+// Each column is laid out at its minimum row pitch; the shorter one then
+// stretches towards the taller, up to its maximum pitch, and is centred if it
+// still comes out shorter. The pitches are set per script (its LAYOUT): where
+// a column's minimum and maximum are equal, it never stretches and sets the height.
+const [ROW_L_MIN, ROW_L_MAX] = FIGURE.row_l;   // mission row pitch; below about 10 the names get tight
+const [ROW_R_MIN, ROW_R_MAX] = FIGURE.row_r;   // ECV row pitch
+const GROUP_GAP  = 30;   // btw agency groups
+const DOMAIN_GAP = 30;   // btw domain blocks
+
+const BAND_PAD     = 3;  // box overhang above the first and below the last row
+const HEADER_PAD   = 10; // btw block header and its block
+const TOPTITLE_GAP = 18; // btw column title and block header
+
+
+// ---- PAGE ------------------------------------------------------------------
+// WIDTH is fixed at A4; HEIGHT falls out of the row count at the end.
+const PAGE_W = 794;      // A4 portrait at 96 dpi
+const PAD_L  = 210;      // mission label gutter
+const PAD_R  = 200;      // ECV label gutter
+const M = { top: 0, right: 20, left: 40 };  // top set below
+const WIDTH  = PAGE_W;
+const FLOW_W = WIDTH - M.left - PAD_L - PAD_R - M.right;
+
+// Each step is measured off the one before it, so changing a gap moves everything below it.
+const TITLE_Y       = 40;    // btw page top and title
+const SUB_GAP       = 19;    // btw title and subtitle
+const LINE          = 14;    // btw subtitle rows
+const HEAD_RULE_GAP = 10;    // btw subtitle and the rule under the header
+const RULE_GAP      = 28;    // btw columns and the rule above the source line
+// btw the header rule and the first row: room for the column title and its block
+// header, with the same clear space above the title as RULE_GAP leaves under the
+// last box (0.72 em is the height of a capital letter)
+const HEAD_PAD      = (RULE_GAP - BAND_PAD) + Math.round(0.72 * GROUP_SIZE) + TOPTITLE_GAP + HEADER_PAD;
+const NOTE_GAP      = 20;    // source line
+const FOOT_PAD      = 40;    // bottom
+
+// greedy wrap against real glyph widths, measured in a throwaway svg
+function wrapText(text, size, maxW) {
+  const probe = d3.select("body").append("svg")
+    .style("position", "absolute").style("visibility", "hidden");
+  const t = probe.append("text").attr("font-size", size);
+  const lines = [];
+  let cur = "";
+  text.split(" ").forEach(w => {
+    const test = cur ? cur + " " + w : w;
+    t.text(test);
+    if (cur && t.node().getComputedTextLength() > maxW) { lines.push(cur); cur = w; }
+    else cur = test;
+  });
+  if (cur) lines.push(cur);
+  probe.remove();
+  return lines;
+}
+
+const SUB_LINES   = wrapText(SUBTITLES.join(" "), SUB_SIZE, WIDTH - M.left - M.right);
+
+// legend row: the link types that occur, in LINK_DASH order, then any others
+const LEGEND_GAP   = 17;    // btw last subtitle row and the legend row
+const typesPresent = new Set(DATA.links.map(l => l.link_type));
+const LEGEND_TYPES = [...Object.keys(LINK_DASH).filter(t => typesPresent.has(t)),
+                      ...[...typesPresent].filter(t => !(t in LINK_DASH)).sort()];
+const LEGEND_Y    = TITLE_Y + SUB_GAP + (SUB_LINES.length - 1) * LINE + (LEGEND_TYPES.length ? LEGEND_GAP : 0);
+const HEAD_RULE_Y = LEGEND_Y + HEAD_RULE_GAP;
+M.top = HEAD_RULE_Y + HEAD_PAD;
+
+
+// ---- NODES AND LINKS -------------------------------------------------------
+const sats = DATA.sat_nodes.map((d, i) => ({ ...d, i }));
+const ecvs = DATA.ecv_nodes.map((d, i) => ({ ...d, i }));
+const satByName = Object.fromEntries(sats.map(d => [d.name, d]));
+const ecvByName = Object.fromEntries(ecvs.map(d => [d.name, d]));
+
+const links = DATA.links
+  .filter(l => satByName[l.source] && ecvByName[l.target])
+  .map(l => ({ ...l, si: satByName[l.source].i, ti: ecvByName[l.target].i }));
+
+const satTotal = {}, ecvTotal = {};
+links.forEach(l => {
+  satTotal[l.si] = (satTotal[l.si] || 0) + l.value;
+  ecvTotal[l.ti] = (ecvTotal[l.ti] || 0) + l.value;
+});
+
+
+// ---- COLOUR LOOKUPS ---------------------------------------------------------
+const BY_MISSION    = FIGURE.color_by.startsWith("mission");
+const MISSION_BOXES = FIGURE.color_by === "mission";          // boxes + black labels
+const MISSION_TEXT  = FIGURE.color_by === "mission-text";     // coloured labels, agency band
+const missionColor = Object.fromEntries(
+  sats.map((d, i) => [d.name, MISSION_PALETTE[i % MISSION_PALETTE.length]]));
+const darken = (hex, k = 0.72) => "#" + [1, 3, 5]
+  .map(i => Math.round(parseInt(hex.slice(i, i + 2), 16) * k).toString(16).padStart(2, "0")).join("");
+const lighten = (hex, k = 0.35) => "#" + [1, 3, 5]
+  .map(i => { const c = parseInt(hex.slice(i, i + 2), 16); return Math.round(c + (255 - c) * k).toString(16).padStart(2, "0"); }).join("");
+
+const flowColor  = l => isGreyDerived(l.link_type) ? DERIVED_GREY
+  : BY_MISSION ? missionColor[l.source] : ofAgency(AGENCY_COLOR, l.agency, FALLBACK.flow);
+const satColor   = d => BY_MISSION ? missionColor[d.name]   : ofAgency(AGENCY_COLOR, d.agency, FALLBACK.flow);
+const labelColor = d => MISSION_TEXT ? (DARK ? lighten : darken)(missionColor[d.name]) : INK;   // readable against the page
+
+
+// ---- BLOCKS ----------------------------------------------------------------
+// Each agency group and each domain is one continuous run of rows.
+const runs = (items, key) => items.reduce((acc, d) => {
+  const last = acc[acc.length - 1];
+  if (last && last.name === key(d)) last.items.push(d);
+  else acc.push({ name: key(d), items: [d] });
+  return acc;
+}, []);
+
+const groups = runs(sats, d => d.agency);
+const blocks = runs(ecvs, d => d.domain);
+
+
+// ---- PLACE ROWS ------------------------------------------------------------
+const gapsL = (groups.length - 1) * GROUP_GAP, gapsR = (blocks.length - 1) * DOMAIN_GAP;
+const target = Math.max(gapsL + sats.length * ROW_L_MIN, gapsR + ecvs.length * ROW_R_MIN);
+const ROW_L = Math.min(ROW_L_MAX, Math.max(ROW_L_MIN, (target - gapsL) / sats.length));
+const ROW_R = Math.min(ROW_R_MAX, Math.max(ROW_R_MIN, (target - gapsR) / ecvs.length));
+
+const place = (rs, pitch, gap) => {
+  let y = 0;
+  rs.forEach((r, i) => {
+    if (i > 0) y += gap;
+    r.top = y;
+    r.items.forEach(d => { d.cy = y + pitch / 2; y += pitch; });
+    r.bot = y;
+  });
+  return y;
+};
+const leftH  = place(groups, ROW_L, GROUP_GAP);
+const rightH = place(blocks, ROW_R, DOMAIN_GAP);
+const colH = Math.max(leftH, rightH);
+
+// centre whichever column came out shorter
+const shiftL = (colH - leftH) / 2, shiftR = (colH - rightH) / 2;
+groups.forEach(gr => { gr.top += shiftL; gr.bot += shiftL; gr.items.forEach(d => d.cy += shiftL); });
+blocks.forEach(b  => { b.top  += shiftR; b.bot  += shiftR; b.items.forEach(d  => d.cy += shiftR); });
+
+
+// ---- SCALE -----------------------------------------------------------------
+// One unit for both columns, so bar heights and link widths stay comparable.
+const maxSat = Math.max(...Object.values(satTotal));
+const maxEcv = Math.max(...Object.values(ecvTotal));
+const U = Math.min((ROW_L - 2) / maxSat, (ROW_R - 3) / maxEcv);
+
+// A link is stacked at its true pitch but drawn no thinner than MIN_LINK, so a
+// bar is sized from what its strokes actually cover.
+const linkPitch = l => l.value * U;
+const linkW     = l => Math.max(linkPitch(l), MIN_LINK);
+const overhang  = l => (linkW(l) - linkPitch(l)) / 2;
+const bundleH   = ls => ls.length
+  ? ls.reduce((a, l) => a + linkPitch(l), 0) + overhang(ls[0]) + overhang(ls[ls.length - 1])
+  : 0;
+const srcLinks = d => links.filter(l => l.si === d.i).sort((a, b) => a.ti - b.ti);
+const dstLinks = d => links.filter(l => l.ti === d.i).sort((a, b) => a.si - b.si);
+
+sats.forEach(d => { d.h = Math.max(MIN_LINK, bundleH(srcLinks(d))); d.y0 = d.cy - d.h / 2; });
+ecvs.forEach(d => { d.h = bundleH(dstLinks(d)); d.y0 = d.cy - d.h / 2; });
+
+
+// ---- LINK ENDS -------------------------------------------------------------
+const stack = (ls, y0, key) => {
+  let c = y0 + (ls.length ? overhang(ls[0]) : 0);
+  ls.forEach(l => { l.w = linkW(l); l[key] = c + linkPitch(l) / 2; c += linkPitch(l); });
+};
+sats.forEach(d => stack(srcLinks(d), d.y0, "sy"));
+ecvs.forEach(d => stack(dstLinks(d), d.y0, "ty"));
+
+// leaves the mission bar at x = 0, curves, and runs flat into the ECV spine
+const linkPath = l => {
+  const xe = FLOW_W - STUB, xm = xe / 2;
+  return `M0,${l.sy}C${xm},${l.sy} ${xm},${l.ty} ${xe},${l.ty}L${FLOW_W},${l.ty}`;
+};
+
+
+// ---- CANVAS ----------------------------------------------------------------
+// The svg carries its own font and its source, so it still reads right when it
+// is saved on its own (the SVG export).
+const svg = d3.select("#chart").append("svg")
+  .attr("width", WIDTH).attr("xmlns", "http://www.w3.org/2000/svg")
+  .attr("font-family", "Arial, Helvetica, sans-serif");
+// For screen readers: the title names the figure, the description sums it up
+// (the subtitle's first sentence) and says which workbook it was drawn from.
+svg.attr("aria-label", TITLE).attr("aria-describedby", "figure-summary");
+svg.append("desc").attr("id", "figure-summary")
+  .text([SUBTITLES[0], `Drawn from ${FIGURE.source}.`].filter(Boolean).join(" "));
+const bg = svg.append("rect").attr("width", WIDTH).attr("fill", DARK ? "none" : "#fff");   // dark: see-through
+
+// Inside g, x = 0 is where the flows start and y = 0 is the first row; negative
+// x is the left gutter. Page furniture is drawn on svg instead, off X0.
+const g = svg.append("g")
+  .attr("transform", `translate(${M.left + PAD_L}, ${M.top})`);
+
+const BAND_L_X0 = -PAD_L, BAND_L_X1 = -BAR_W - 8;
+const BAND_R_X0 = FLOW_W + 8, BAND_R_X1 = FLOW_W + PAD_R - 8;
+const BAND_L_MID = (BAND_L_X0 + BAND_L_X1) / 2;
+const BAND_R_MID = (BAND_R_X0 + BAND_R_X1) / 2;
+const LABEL_L_X = BAND_L_X1 - 4, LABEL_R_X = FLOW_W + 12;
+
+
+// ---- DRAW: BACKDROP --------------------------------------------------------
+// tinted bands behind the agency groups, or one tinted box per mission
+g.selectAll("rect.agencyband").data(MISSION_BOXES ? [] : groups).join("rect").attr("class", "agencyband")
+  .attr("x", BAND_L_X0).attr("y", d => d.top - BAND_PAD)
+  .attr("width", BAND_L_X1 - BAND_L_X0).attr("height", d => d.bot - d.top + BAND_PAD * 2)
+  .attr("fill", d => ofAgency(AGENCY_BAND, d.name, FALLBACK.band)).attr("fill-opacity", AGENCY_BAND_OPACITY);
+
+g.selectAll("rect.missionbox").data(MISSION_BOXES ? sats : []).join("rect").attr("class", "missionbox")
+  .attr("x", BAND_L_X0).attr("y", d => d.cy - ROW_L / 2 + MISSION_BOX_GAP / 2)
+  .attr("width", BAND_L_X1 - BAND_L_X0).attr("height", ROW_L - MISSION_BOX_GAP)
+  .attr("fill", d => missionColor[d.name]).attr("fill-opacity", MISSION_BOX_OPACITY);
+
+// grey domain bands behind the ECVs
+g.selectAll("rect.band").data(blocks).join("rect").attr("class", "band")
+  .attr("x", BAND_R_X0).attr("y", d => d.top - BAND_PAD)
+  .attr("width", BAND_R_X1 - BAND_R_X0).attr("height", d => d.bot - d.top + BAND_PAD * 2)
+  .attr("fill", BAND).attr("fill-opacity", BAND_OPACITY);
+
+g.selectAll("rect.spine").data(blocks).join("rect").attr("class", "spine")
+  .attr("x", FLOW_W + 2.5).attr("y", d => d.top - BAND_PAD)
+  .attr("width", 2.5).attr("height", d => d.bot - d.top + BAND_PAD * 2)
+  .attr("fill", DOMAIN_SPINE);
+
+
+// ---- DRAW: FLOWS -----------------------------------------------------------
+// Drawn static here; attachInteraction(), at the end, adds the hover.
+g.append("g").attr("class", "links").selectAll("path").data(links).join("path")
+  .attr("class", "link").attr("d", linkPath).attr("fill", "none")
+  .attr("stroke", flowColor)
+  .attr("stroke-opacity", d => LINK_OPACITY[d.link_type] ?? LINK_OPACITY_DEFAULT)
+  .attr("stroke-dasharray", d => LINK_DASH[d.link_type] ?? LINK_DASH_DEFAULT)
+  .attr("stroke-width", d => d.w);
+
+
+// ---- DRAW: MARKS -----------------------------------------------------------
+// The mission bars, drawn over the flows they send out.
+g.append("g").selectAll("rect.sat").data(sats).join("rect").attr("class", "sat")
+  .attr("x", -BAR_W).attr("y", d => d.y0)
+  .attr("width", BAR_W).attr("height", d => d.h)
+  .attr("fill", satColor);
+
+
+// ---- DRAW: TEXT ------------------------------------------------------------
+// Each column title sits the same distance above its own column's first block,
+// so it follows a shorter column down when that column is centred.
+const colTitleY = rs => rs[0].top - HEADER_PAD - TOPTITLE_GAP;
+
+// left column: its title, the agency headers, then the mission labels
+g.append("text").attr("class", "coltitle")
+  .attr("x", BAND_L_MID).attr("y", colTitleY(groups))
+  .attr("text-anchor", "middle")
+  .attr("font-size", GROUP_SIZE).attr("font-weight", 700).attr("letter-spacing", HEADER_TRACK)
+  .attr("fill", INK)
+  .text("SATELLITE MISSIONS");
+
+g.selectAll("text.grouphead").data(groups).join("text").attr("class", "grouphead")
+  .attr("x", LABEL_L_X).attr("y", d => d.top - HEADER_PAD).attr("text-anchor", "end")
+  .attr("font-size", GROUP_SIZE).attr("font-weight", 700).attr("letter-spacing", GROUP_TRACK)
+  .attr("fill", d => ofAgency(AGENCY_COLOR_DARK, d.name, FALLBACK.text))
+  .text(d => d.name + "  (" + d.items.length + ")");
+
+g.append("g").selectAll("text.satlabel").data(sats).join("text").attr("class", "satlabel")
+  .attr("x", LABEL_L_X).attr("y", d => d.cy).attr("dy", "0.34em")
+  .attr("text-anchor", "end").attr("font-size", SAT_SIZE)
+  .attr("fill", labelColor).attr("font-weight", MISSION_TEXT ? 600 : null)
+  .text(d => d.label)
+  .append("tspan").attr("fill", MUTED).text(d => ` (${srcLinks(d).length})`);   // its number of links
+
+// right column: the same, mirrored; a script can put a word before each domain name
+g.append("text").attr("class", "coltitle")
+  .attr("x", BAND_R_MID).attr("y", colTitleY(blocks))
+  .attr("text-anchor", "middle")
+  .attr("font-size", GROUP_SIZE).attr("font-weight", 700).attr("letter-spacing", HEADER_TRACK)
+  .attr("fill", INK)
+  .text("ESA CCI ECV PROJECTS");
+
+g.selectAll("text.dom").data(blocks).join("text").attr("class", "dom")
+  .attr("x", LABEL_R_X).attr("y", d => d.top - HEADER_PAD)
+  .attr("font-size", DOMAIN_SIZE).attr("font-weight", 700).attr("letter-spacing", HEADER_TRACK)
+  .attr("fill", SECTION_TITLE)  // same grey as the column title, so the two read as one hierarchy
+  .text(d => FIGURE.domain_prefix + d.name + "  (" + d.items.length + ")");
+
+g.append("g").selectAll("text.ecv").data(ecvs).join("text").attr("class", "ecv")
+  .attr("x", LABEL_R_X).attr("y", d => d.cy).attr("dy", "0.34em")
+  .attr("font-size", ECV_SIZE).attr("fill", INK)
+  .text(d => d.label)
+  .append("tspan").attr("fill", MUTED).text(d => ` (${dstLinks(d).length})`);
+
+
+// ---- DRAW: HEADER ----------------------------------------------------------
+const X0 = M.left;
+
+svg.append("text").attr("x", X0).attr("y", TITLE_Y)
+  .attr("font-size", TITLE_SIZE).attr("font-weight", 700).attr("fill", INK)
+  .text(TITLE);
+
+SUB_LINES.forEach((t, i) => {
+  svg.append("text").attr("x", X0).attr("y", TITLE_Y + SUB_GAP + i * LINE)
+    .attr("font-size", SUB_SIZE).attr("fill", MUTED)
+    .text(t);
+});
+
+// link-style legend: a stroke sample and its name per type, laid out left to right
+let legendX = X0;
+LEGEND_TYPES.forEach(t => {
+  const SAMPLE_W = 26, SAMPLE_GAP = 7, ITEM_GAP = 22;
+  const item = svg.append("g").attr("class", "legenditem").datum(t);
+  item.append("line").attr("x1", legendX).attr("x2", legendX + SAMPLE_W)
+    .attr("y1", LEGEND_Y - 3.5).attr("y2", LEGEND_Y - 3.5)
+    .attr("stroke", isGreyDerived(t) ? DERIVED_GREY : LEGEND_INK).attr("stroke-width", 1.8)
+    .attr("stroke-dasharray", LINK_DASH[t] ?? LINK_DASH_DEFAULT);
+  const label = item.append("text").attr("x", legendX + SAMPLE_W + SAMPLE_GAP).attr("y", LEGEND_Y)
+    .attr("font-size", SUB_SIZE).attr("fill", MUTED)
+    .text(LINK_LABEL[t] || t);
+  legendX += SAMPLE_W + SAMPLE_GAP + label.node().getComputedTextLength() + ITEM_GAP;
+});
+
+svg.append("line").attr("x1", X0).attr("x2", WIDTH - M.right)
+  .attr("y1", HEAD_RULE_Y).attr("y2", HEAD_RULE_Y).attr("stroke", RULE).attr("stroke-opacity", RULE_OPACITY);
+
+
+// ---- DRAW: FOOTER ----------------------------------------------------------
+// the note and the source, run together under a rule
+const ruleY = M.top + colH + RULE_GAP;
+svg.append("line").attr("x1", X0).attr("x2", WIDTH - M.right)
+  .attr("y1", ruleY).attr("y2", ruleY).attr("stroke", RULE).attr("stroke-opacity", RULE_OPACITY);
+
+const FOOT_LINES = wrapText([NOTE, SOURCE, VERSION_NOTE].filter(Boolean).join(" "), NOTE_SIZE, WIDTH - M.left - M.right);
+const sourceY = ruleY + NOTE_GAP;
+FOOT_LINES.forEach((t, i) => {
+  svg.append("text").attr("x", X0).attr("y", sourceY + i * LINE)
+    .attr("font-size", NOTE_SIZE).attr("fill", MUTED).attr("font-style", "italic")
+    .text(t);
+});
+
+const HEIGHT = sourceY + (FOOT_LINES.length - 1) * LINE + FOOT_PAD;
+svg.attr("height", HEIGHT).attr("viewBox", `0 0 ${WIDTH} ${HEIGHT}`);
+bg.attr("height", HEIGHT);
+
+// ?export: a printed page is the figure and nothing more, for the PDF
+if (EXPORT) d3.select("head").append("style").text(`@page { size: ${WIDTH}px ${HEIGHT}px; margin: 0; }`);
+
+
+// ---- INTERACT --------------------------------------------------------------
+// Hover, keyboard focus and click-to-pin: see src/ecv-mission-interactive.html.
+attachInteraction({
+  svg, g, sats, ecvs, links, groups, blocks, linkPath,
+  rowL: ROW_L, rowR: ROW_R, headerPad: HEADER_PAD,
+  leftX: [BAND_L_X0, 0], rightX: [FLOW_W, BAND_R_X1],   // a row's hover target: label band to flow edge
+  linkLabel: LINK_LABEL, linkNotes: DATA.link_type_notes,
+  // what a row's card counts against: "Sentinel-6 supplies 6 of the 28 <ecvScope>."
+  ecvScope: FIGURE.ecv_scope, satScope: FIGURE.sat_scope,
+});
+
+</script>
+</body>
+</html>
