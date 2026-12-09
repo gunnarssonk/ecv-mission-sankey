@@ -1,5 +1,5 @@
 {
-  "python.defaultInterpreterPath": "/Users/klara.gunnarsson/miniforge3/envs/esa_env/bin/python3",
+  "python.defaultInterpreterPath": "/Users/klara.gunnarsson/miniforge3/envs/ecv-mission-sankey/bin/python3",
   "python-envs.defaultEnvManager": "ms-python.python:conda",
   "python-envs.defaultPackageManager": "ms-python.python:conda"
 }
